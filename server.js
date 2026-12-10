@@ -12,13 +12,23 @@ const fs = require("fs");
 const crypto = require("crypto");
 
 const DEFAULT_ORIGINS = ["https://scalelabai.ca", "https://www.scalelabai.ca"];
-const messageSchema = z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(2000) });
+const DAY_MS = 24 * 60 * 60 * 1000;
+// Assistant turns come back from the browser, so each carries the signature this
+// server gave it (see createTurnSigner); a turn without a valid one is rejected.
+const messageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string().trim().min(1).max(2000),
+  sig: z.string().max(128).optional(),
+});
 const chatSchema = z.object({
-  conversationId: z.string().uuid().optional(),
+  conversationId: z.string().uuid(),
   messages: z.array(messageSchema).min(1).max(30),
 }).superRefine((value, ctx) => {
   if (value.messages.reduce((sum, message) => sum + message.content.length, 0) > 20000) {
     ctx.addIssue({ code: "custom", message: "Conversation is too long" });
+  }
+  if (value.messages[value.messages.length - 1]?.role !== "user") {
+    ctx.addIssue({ code: "custom", message: "The last message must be from the visitor" });
   }
 });
 const leadSchema = z.object({
@@ -50,6 +60,50 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character]);
 }
 function publicError(res, status, message) { return res.status(status).json({ error: message }); }
+function limitFrom(value, fallback) {
+  const number = Number.parseInt(value, 10);
+  return Number.isInteger(number) && number >= 0 ? number : fallback;
+}
+
+/** In-memory count of events per key over a rolling window (this process only; resets on restart). */
+function createRollingCounter({ windowMs = DAY_MS, now = Date.now } = {}) {
+  const hits = new Map();
+  function recent(key) {
+    const cutoff = now() - windowMs;
+    const list = (hits.get(key) || []).filter((at) => at > cutoff);
+    if (list.length) hits.set(key, list); else hits.delete(key);
+    return list;
+  }
+  return {
+    count: (key) => recent(key).length,
+    add(key) {
+      if (hits.size > 10000) for (const stale of [...hits.keys()]) recent(stale);
+      hits.set(key, [...recent(key), now()]);
+    },
+  };
+}
+
+/**
+ * Signs each assistant reply for its conversation, so a browser cannot invent
+ * assistant turns (such as a fake "your details are confirmed"). The key is
+ * CHAT_SIGNING_SECRET, or else derived from ANTHROPIC_API_KEY so it survives restarts.
+ */
+function createTurnSigner(env) {
+  let key;
+  if (env.CHAT_SIGNING_SECRET) key = Buffer.from(env.CHAT_SIGNING_SECRET);
+  else if (env.ANTHROPIC_API_KEY) key = crypto.createHmac("sha256", env.ANTHROPIC_API_KEY).update("scalelab-chat-turn-signing-v1").digest();
+  else {
+    key = crypto.randomBytes(32);
+    console.warn("No CHAT_SIGNING_SECRET or ANTHROPIC_API_KEY; chat turn signatures will not survive a restart");
+  }
+  const sign = (conversationId, content) => crypto.createHmac("sha256", key).update(`${conversationId}\n${content}`).digest("base64url");
+  function verify(conversationId, content, signature) {
+    const expected = Buffer.from(sign(conversationId, content));
+    const supplied = Buffer.from(String(signature || ""));
+    return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+  }
+  return { sign, verify };
+}
 async function retry(operation, attempts = 3) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -134,12 +188,22 @@ function createNotifier({ env, services, store }) {
     if (env.PUBLIC_BASE_URL) options.statusCallback = `${env.PUBLIC_BASE_URL.replace(/\/$/, "")}/api/twilio/status`;
     return services.smsClient.messages.create(options);
   }
+  // SMS alerts cost money per message, so at most LEAD_SMS_DAILY_LIMIT go out in any
+  // 24 hours. Leads past the limit are still saved and still emailed.
+  const smsLimit = limitFrom(env.LEAD_SMS_DAILY_LIMIT, 20);
+  const smsSent = createRollingCounter();
   return async function notify(lead) {
-    const outcomes = await Promise.allSettled([retry(() => sendEmail(lead)), retry(() => sendSms(lead))]);
-    await Promise.allSettled([store.updateStatus(lead.id, "email", outcomes[0].status === "fulfilled" ? "sent" : "failed"), store.updateStatus(lead.id, "sms", outcomes[1].status === "fulfilled" ? "accepted" : "failed")]);
+    const smsAllowed = smsSent.count("all") < smsLimit;
+    if (smsAllowed) smsSent.add("all");
+    const outcomes = await Promise.allSettled([
+      retry(() => sendEmail(lead)),
+      smsAllowed ? retry(() => sendSms(lead)) : Promise.reject(new Error(`daily SMS alert limit (${smsLimit}) reached`)),
+    ]);
+    const smsStatus = !smsAllowed ? "skipped_limit" : outcomes[1].status === "fulfilled" ? "accepted" : "failed";
+    await Promise.allSettled([store.updateStatus(lead.id, "email", outcomes[0].status === "fulfilled" ? "sent" : "failed"), store.updateStatus(lead.id, "sms", smsStatus)]);
     if (outcomes[1].status === "fulfilled" && outcomes[1].value?.sid) await store.recordSms(lead.id, outcomes[1].value.sid);
     if (outcomes[0].status === "rejected") console.error(`Lead ${lead.id} email failed: ${outcomes[0].reason?.message}`);
-    if (outcomes[1].status === "rejected") console.error(`Lead ${lead.id} SMS failed: ${outcomes[1].reason?.message}`);
+    if (outcomes[1].status === "rejected") console.error(`Lead ${lead.id} SMS ${smsAllowed ? "failed" : "skipped"}: ${outcomes[1].reason?.message}`);
   };
 }
 
@@ -147,28 +211,47 @@ function createApp({ env = process.env, services = createServices(env), store = 
   const app = express();
   const allowedOrigins = new Set((env.ALLOWED_ORIGINS || DEFAULT_ORIGINS.join(",")).split(",").map((value) => value.trim()).filter(Boolean));
   const notify = createNotifier({ env, services, store });
+  const signer = createTurnSigner(env);
+  // Each conversation can save one lead, and a browser can start any number of
+  // conversations, so saved leads are also capped per IP per 24 hours.
+  const leadsPerIp = limitFrom(env.LEADS_PER_IP_PER_DAY, 3);
+  const leadsByIp = createRollingCounter();
   app.set("trust proxy", 1);
   app.use(cors({ origin(origin, callback) { callback(null, !origin || allowedOrigins.has(origin)); } }));
   app.use(express.json({ limit: "32kb" }));
   app.use(express.urlencoded({ extended: false, limit: "16kb" }));
-  app.use(express.static(path.join(__dirname)));
+  // No static file serving: the widget is served by the website, and this folder
+  // holds the source, dependencies and (without DATABASE_URL) the leads file.
   app.get("/health", (_req, res) => res.json({ status: "ok" }));
   app.post("/api/chat", rateLimit({ windowMs: 60000, limit: 15, standardHeaders: true, legacyHeaders: false }), async (req, res) => {
     const parsed = chatSchema.safeParse(req.body);
     if (!parsed.success) return publicError(res, 400, "Invalid conversation request");
+    const { conversationId, messages } = parsed.data;
+    if (messages.some((message) => message.role === "assistant" && !signer.verify(conversationId, message.content, message.sig))) {
+      return publicError(res, 400, "Invalid conversation request");
+    }
     try {
-      const response = await services.anthropic.messages.create({ model: env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001", max_tokens: 512, system: SYSTEM_PROMPT, messages: parsed.data.messages, tools: [LEAD_TOOL] });
+      const response = await services.anthropic.messages.create({ model: env.ANTHROPIC_MODEL || "claude-haiku-4-5-20251001", max_tokens: 512, system: SYSTEM_PROMPT, messages: messages.map(({ role, content }) => ({ role, content })), tools: [LEAD_TOOL] });
       const text = response.content.filter((block) => block.type === "text").map((block) => block.text).join("\n").trim();
       const toolUse = response.content.find((block) => block.type === "tool_use" && block.name === LEAD_TOOL.name);
       let leadCaptured = false;
       if (toolUse) {
         const leadInput = leadSchema.safeParse(toolUse.input);
         if (!leadInput.success) throw new Error("Model returned an invalid lead payload");
-        const lead = { id: crypto.randomUUID(), conversationId: parsed.data.conversationId || crypto.randomUUID(), ...leadInput.data, timestamp: new Date().toISOString() };
-        leadCaptured = await store.save(lead);
-        if (leadCaptured) setImmediate(() => notify(lead).catch((error) => console.error(`Lead ${lead.id} notification job failed: ${error.message}`)));
+        const ip = req.ip || "unknown";
+        if (leadsByIp.count(ip) >= leadsPerIp) {
+          console.warn(`Lead not saved: ${leadsPerIp} leads from this IP in the last 24 hours`);
+        } else {
+          const lead = { id: crypto.randomUUID(), conversationId, ...leadInput.data, timestamp: new Date().toISOString() };
+          leadCaptured = await store.save(lead);
+          if (leadCaptured) {
+            leadsByIp.add(ip);
+            setImmediate(() => notify(lead).catch((error) => console.error(`Lead ${lead.id} notification job failed: ${error.message}`)));
+          }
+        }
       }
-      return res.json({ content: text || (leadCaptured ? "Thanks — your details are confirmed. The ScaleLab AI team will follow up shortly." : "Tell me a little more about what you need help with."), leadCaptured });
+      const content = text || (leadCaptured ? "Thanks — your details are confirmed. The ScaleLab AI team will follow up shortly." : "Tell me a little more about what you need help with.");
+      return res.json({ content, leadCaptured, sig: signer.sign(conversationId, content) });
     } catch (error) {
       console.error(`Chat request failed: ${error.name || "Error"} ${error.status || ""}`.trim());
       return publicError(res, 502, "The assistant is temporarily unavailable. Please try again shortly.");
@@ -205,4 +288,4 @@ async function startServer() {
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 if (require.main === module) startServer().catch((error) => { console.error(`Startup failed: ${error.message}`); process.exit(1); });
-module.exports = { createApp, LeadStore, leadSchema, chatSchema, escapeHtml, retry };
+module.exports = { createApp, LeadStore, leadSchema, chatSchema, escapeHtml, retry, createRollingCounter, createTurnSigner };
