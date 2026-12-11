@@ -59,6 +59,22 @@ test("rejects malformed and oversized chat requests", async () => {
   } finally { await context.close(); }
 });
 
+test("offers the calendar and saves a lead without a phone number", async () => {
+  const noPhone = [LEAD_REPLY[0], { ...LEAD_REPLY[1], input: { ...LEAD_REPLY[1].input, phone: undefined } }];
+  const context = setup(noPhone);
+  try {
+    const response = await post(context.base, { conversationId: crypto.randomUUID(), messages: [{ role: "user", content: "I confirm those details." }] });
+    assert.equal((await response.json()).leadCaptured, true);
+    const request = context.sentToModel[0];
+    assert.equal(request.tools[0].input_schema.required.includes("phone"), false);
+    assert.match(request.system, /Book a call/);
+    assert.match(request.system, /Do not ask for a phone number/);
+    assert.equal(context.saved[0].phone, "");
+    await waitFor(() => context.sms.length === 1);
+    assert.match(context.sms[0].body, /no phone/);
+  } finally { await context.close(); }
+});
+
 test("captures a validated structured lead once", async () => {
   const context = setup(LEAD_REPLY);
   const body = { conversationId: crypto.randomUUID(), messages: [{ role: "user", content: "I confirm those details." }] };
