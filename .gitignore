@@ -1,5 +1,6 @@
 # Customer data
 leads.json
+submissions.json
 
 # Environment variables — never commit these
 .env
